@@ -442,16 +442,16 @@ README.md
 - Token usage 是可观测子集，缺失部分保持未知，不用于直接核对账单。
 - API 与工具 metadata 使用项目名，旧配置及数据文件名保留兼容读取；核心直接依赖已固定，但未完整锁定所有传递依赖。
 - CI 使用离线 Mock 和隔离数据，不验证真实模型回答质量或供应商可用性；真实模型评测需通过 `evals/` 单独执行。
-## Demo
+## Demo 演示示例
 
-### SQL Query
+### SQL 数据查询
 
-Ask natural-language questions against structured business data.
+通过自然语言对合成电商业务数据进行受控 SQL 查询：
 
-![SQL Demo](docs/images/sql-demo.png)
+![SQL Demo](docs/images/sql_demo.png)
 
-### Knowledge Base RAG
+### 知识库 RAG 问答
 
-Retrieve policy documents and generate grounded answers with source attribution.
+检索业务规则文档并生成带来源溯源的回答：
 
-![RAG Demo](docs/images/rag-demo.png)
+![RAG Demo](docs/images/rag_demo.png)
