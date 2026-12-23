@@ -173,7 +173,9 @@ python -m scripts.run_regression
 
 pytest 和 regression 使用测试专用隔离：无效测试凭证、项目外临时 SQLite 数据、Mock LLM/HTTP/检索器、socket/DNS guard；阻止读取私有根 `.env`，RAG 回归不启动 Milvus。测试保护不进入正常业务启动链路。原 8 个 regression 模块继续通过 subprocess 执行，pytest 包含这 8 个包装用例。
 
-**2026-10-02 验收记录：**
+### 历史验收记录（2026-10-02）
+
+下表中的 96 项对应 10 月 2 日版本。后续两次验收分别通过 125 项和 138 项。各版本单独计数，独立运行的 8 个模块也不重复计入 pytest 总数。
 
 | 检查 | 实际结果 |
 | --- | --- |
@@ -189,9 +191,13 @@ pytest 和 regression 使用测试专用隔离：无效测试凭证、项目外�
 
 96 是 pytest 用例数量，不是所有原脚本内部断言的总数，也不是模型正确率。
 
-**历史验证记录（2026-10-15，行级权限与有限重试合并前）：** SSE 与命名兼容改造后，本地 `python -B -m pytest -q -p no:cacheprovider` 为 **125 passed, 2 warnings in 51.31s**，独立八模块回归 8/8 通过。该次 125 项包含原有 97 项、13 项 SSE 检查及 15 项命名兼容检查；8 个回归包装已包含在总数中。两个警告来自现有依赖弃用提示。真实模型评测未运行；本机 SSE 验证使用阻断外部网络的 Mock 图。此数字是当时的历史结果，不是当前 main 的总数。
+### 历史验证记录（2026-10-15）
 
-**行级权限与有限重试功能验收快照（2026-10-21）：** 快进合并到 `main` 的验收提交为 `6130e401ec623102bc7af1ec552ec62011e03062`。该提交上的本地 pytest 为 **138 passed, 2 warnings in 49.25s**（在此前 125 项上新增 13 项）；独立八模块回归 8/8 通过，`git diff --check` 通过。GitHub Actions [run #6](https://github.com/wutian88/ai-data-assistant/actions/runs/39533548061) 对应此功能验收提交并成功。8 个回归包装用例已包含在 138 项内。这是功能验收快照，不表示后续文档提交后的最新 HEAD。
+行级权限与有限重试合并前，SSE 与命名兼容改造后，本地 `python -B -m pytest -q -p no:cacheprovider` 为 **125 passed, 2 warnings in 51.31s**，独立八模块回归 8/8 通过。该次 125 项包含原有 97 项、13 项 SSE 检查及 15 项命名兼容检查；8 个回归包装已包含在总数中。两个警告来自现有依赖弃用提示。真实模型评测未运行；本机 SSE 验证使用阻断外部网络的 Mock 图。此数字是当时的历史结果，不是当前 main 的总数。
+
+### 行级权限与有限重试功能验收（2026-10-21）
+
+快进合并到 `main` 的验收提交为 `6130e401ec623102bc7af1ec552ec62011e03062`。该提交上的本地 pytest 为 **138 passed, 2 warnings in 49.25s**（在此前 125 项上新增 13 项）；独立八模块回归 8/8 通过，`git diff --check` 通过。GitHub Actions [run #6](https://github.com/wutian88/ai-data-assistant/actions/runs/39533548061) 对应此功能验收提交并成功。该记录仅对应上述提交。
 
 GitHub Actions 在 push、pull request 或手动触发时使用 Python 3.13，分别执行依赖安装、pytest、8 模块 regression；checkout/setup-python 固定版本 SHA，权限为 `contents: read`。2026-10-15 将 SSE 与命名兼容改造快进推送到 `main` 后，远程 `Offline regression` 已成功完成；远程状态仍以工作流运行页面和上方 badge 为准。历史本地验证记录不能代替远程执行结果。
 
@@ -331,7 +337,7 @@ python -m streamlit run ui/app.py --server.address 127.0.0.1 --browser.gatherUsa
 
 打开 `http://127.0.0.1:8501`，侧栏确认 API Base URL、API Key 和 Session 身份（默认 `user_a`，可切换 `user_b`），输入问题后发送。根 `.env` 中需配置非空且不同的 `SESSION_USER_A_KEY`、`SESSION_USER_B_KEY`；UI 读取所选身份对应的 Key，并同时发送 `X-API-Key` 和 `X-Session-Key`。UI 当前使用 `/ask` 单次问答，缺少所选身份的 Session Key 时会在发送前提示配置错误，即使问题走 RAG 也不会发送。Thread API 仍可通过 `/docs` 单独演示。
 
-> Streamlit 截图待补：补充一次 SQL 和一次 RAG 查询的真实页面截图，保留 Route、Sources、Request ID、Token 与耗时，遮盖凭证后再添加到 README。
+运行后可对照文末的 [SQL 数据查询截图](docs/images/sql_demo.png) 和 [RAG 问答截图](docs/images/rag_demo.png)，查看两类回答的展示效果。
 
 配置仅从项目根 `.env` 读取，已有进程环境变量优先：
 
