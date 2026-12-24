@@ -128,7 +128,7 @@ Agent 只能使用授权的表列表、schema 和 `safe_sql_query` 工具；权�
 
 正常初始化不覆盖已有数据库。已有精确匹配的旧 4 用户/3 商品/5 订单演示库，可显式使用 `--upgrade-demo`：脚本验证完整旧数据，保留经校验的 SQLite 备份并在事务内升级；修改过的旧库和未知数据库会被拒绝，不会自动替换。
 
-SQL 审计保留 success/blocked/timeout/failed 与 SQL 文本，目前写入工作目录的 `sql_audit.log`，不属于 `/data` Volume；Git 忽略该日志。离线测试将审计输出重定向到临时目录。
+SQL 审计记录执行状态（success、blocked、timeout、failed）与 SQL 文本。未设置 `APP_AUDIT_LOG_PATH` 时，日志默认写入当前工作目录的 `sql_audit.log`。仓库的 Compose 配置将路径指定为 `/data/sql_audit.log`，日志随 `/data` 数据卷持久化。Git 忽略该日志，离线测试将输出重定向到临时目录。
 
 ## 7. Security
 
@@ -173,9 +173,11 @@ python -m scripts.run_regression
 
 pytest 和 regression 使用测试专用隔离：无效测试凭证、项目外临时 SQLite 数据、隔离的模型、HTTP 与检索测试组件、socket/DNS guard；阻止读取私有根 `.env`，RAG 回归不启动 Milvus。测试保护不进入正常业务启动链路。原 8 个 regression 模块继续通过 subprocess 执行，pytest 包含这 8 个包装用例。
 
-### 历史验收记录（2026-10-02）
+### 增强版验收（2026-12-24）
 
 当前增强版的验证基线为 [a7efe48](https://github.com/wutian88/ai-data-assistant/commit/a7efe48554f74409df87aebae5f63cd6bb538d68)。本地 pytest 通过 **173 项**，另有 2 条依赖弃用警告。独立运行八模块回归通过 **8/8**，对应包装用例已包含在 173 项中。[GitHub Actions 运行记录](https://github.com/wutian88/ai-data-assistant/actions/runs/51541199194) 显示离线测试和 Docker 构建均通过。该流程不推送镜像，也不自动部署。容器启动验证及限制见第 15 节。
+
+### 历史验收记录（2026-10-02）
 
 下表中的 96 项对应 10 月 2 日版本。后续两次验收分别通过 125 项和 138 项。各版本单独计数，独立运行的 8 个模块也不重复计入 pytest 总数。
 
