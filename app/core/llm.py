@@ -1,3 +1,4 @@
+import math
 import os
 import asyncio
 import threading
@@ -13,7 +14,12 @@ from langchain_openai import ChatOpenAI
 from langchain_community.embeddings import DashScopeEmbeddings
 from openai import APIConnectionError, APIStatusError
 
-from app.core.retries import retry_async, retry_sync
+from app.core.retries import (
+    classify_retryable_error,
+    default_retry_budget,
+    retry_async,
+    retry_sync,
+)
 
 
 # ============================================================
@@ -49,12 +55,23 @@ _sync_model_slot = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
 _async_model_slot = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 
 
+def _parse_retry_jitter(raw: str | None, default: float = 0.2) -> float:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return default
+    if not math.isfinite(value):
+        return default
+    return max(0.0, min(1.0, value))
+
+
+_RETRY_JITTER = _parse_retry_jitter(os.getenv("RETRY_JITTER", "0.2"))
+
+
 def _is_transient_provider_error(error: Exception) -> bool:
-    if isinstance(error, APIConnectionError):
-        return True
-    if isinstance(error, APIStatusError):
-        return error.status_code in {408, 409, 429} or error.status_code >= 500
-    return False
+    return classify_retryable_error(error)
 
 
 class RetryingChatOpenAI(ChatOpenAI):
@@ -80,6 +97,9 @@ class RetryingChatOpenAI(ChatOpenAI):
             base_delay=self.retry_base_delay,
             max_delay=self.retry_max_delay,
             slot=_sync_model_slot,
+            budget=default_retry_budget,
+            jitter=_RETRY_JITTER,
+            operation_name="chat_model_sync",
         )
 
     async def _agenerate(
@@ -98,6 +118,9 @@ class RetryingChatOpenAI(ChatOpenAI):
             base_delay=self.retry_base_delay,
             max_delay=self.retry_max_delay,
             slot=_async_model_slot,
+            budget=default_retry_budget,
+            jitter=_RETRY_JITTER,
+            operation_name="chat_model_async",
         )
 
 

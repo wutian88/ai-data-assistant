@@ -7,13 +7,10 @@ from langgraph.graph import END, START, StateGraph
 
 from app.workflow.router import route_question_with_usage
 from app.mcp.client import call_mcp_tool, get_error_code
-from app.core.observability import extract_usage, empty_service_usage
+from app.core.observability import configure_logging, extract_usage, empty_service_usage
 from app.core.config import MCP_TIMEOUT_SECONDS
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-)
+configure_logging()
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +135,7 @@ async def rag_node(state: AppState) -> dict[str, Any]:
         result = await call_mcp_tool(
             "knowledge_query",
             state["question"],
+            authenticated_user_id=state.get("user_id"),
         )
 
         token_data = extract_usage(

@@ -10,6 +10,7 @@
 """
 
 import sqlite3
+import unicodedata
 from contextlib import closing
 import uuid
 from pathlib import Path
@@ -61,6 +62,11 @@ class ThreadAccessStore:
             raise InvalidUserIdentity("缺少有效的已认证用户身份")
         if len(user_id) > 128:
             raise InvalidUserIdentity("用户身份标识过长")
+        if any(
+            unicodedata.category(ch) in {"Cc", "Cf"} or ch in {"\u2028", "\u2029"}
+            for ch in user_id
+        ):
+            raise InvalidUserIdentity("用户身份标识包含非法控制字符")
         return user_id
 
     def create_thread(self, authenticated_user_id: str) -> str:

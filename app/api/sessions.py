@@ -10,6 +10,7 @@
 
 import asyncio
 import anyio
+import logging
 import os
 import secrets
 import time
@@ -24,7 +25,10 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.core.thread_access import ThreadAccessStore, ThreadNotFound
 from app.core.paths import DATA_DIR, THREAD_OWNERS_DB, CHECKPOINT_DB
-from app.core.config import END_TO_END_TIMEOUT_SECONDS
+from app.core.config import END_TO_END_TIMEOUT_SECONDS, THREAD_LOCKS_MAX_SIZE
+from app.core.observability import metrics
+
+logger = logging.getLogger(__name__)
 
 
 # 测试身份：实际密钥必须放到项目根目录的 .env，不能提交到 Git。
@@ -43,7 +47,7 @@ def resolve_user_id(session_key: str | None) -> str:
         key_a = os.getenv("DAY19_USER_A_KEY")
         key_b = os.getenv("DAY19_USER_B_KEY")
 
-    if not key_a or not key_b or secrets.compare_digest(key_a, key_b):
+    if not key_a or not key_b or secrets.compare_digest(key_a.encode("utf-8"), key_b.encode("utf-8")):
         # 配置错误是服务端错误，绝不能退化成匿名用户或信任请求体 user_id。
         raise HTTPException(status_code=503, detail="Session authentication not configured")
 
@@ -51,8 +55,9 @@ def resolve_user_id(session_key: str | None) -> str:
         raise HTTPException(status_code=401, detail="Invalid session credentials")
 
     # 两组密钥均执行定时安全的字符串比较；只返回服务端固定身份。
-    matches_a = secrets.compare_digest(session_key, key_a)
-    matches_b = secrets.compare_digest(session_key, key_b)
+    session_bytes = session_key.encode("utf-8")
+    matches_a = secrets.compare_digest(session_bytes, key_a.encode("utf-8"))
+    matches_b = secrets.compare_digest(session_bytes, key_b.encode("utf-8"))
     if matches_a:
         return "user_a"
     if matches_b:
@@ -260,13 +265,44 @@ def create_session_router(
                         "recursion_limit": request.app.state.session_recursion_limit,
                     },
                 )
+        except asyncio.CancelledError:
+            metrics.inc("request_cancellations_total", endpoint="threads_ask")
+            logger.warning("[%s] thread ask cancelled | thread_id=%s", request_id, thread_id)
+            raise
         except TimeoutError as exc:
+            metrics.inc("request_timeouts_total", endpoint="threads_ask")
             raise HTTPException(status_code=504, detail="END_TO_END_TIMEOUT") from exc
         finally:
-            thread_lock.release()
+            with anyio.CancelScope(shield=True):
+                async with request.app.state.thread_locks_guard:
+                    thread_lock.release()
+                    # Keep memory bounded while retaining recent locks for compatibility.
+                    raw_max_locks = os.getenv("THREAD_LOCKS_MAX_SIZE")
+                    try:
+                        max_locks = max(1, int(raw_max_locks.strip())) if (raw_max_locks and raw_max_locks.strip()) else THREAD_LOCKS_MAX_SIZE
+                    except ValueError:
+                        max_locks = THREAD_LOCKS_MAX_SIZE
+                    if len(request.app.state.thread_locks) > max_locks:
+                        for key in list(request.app.state.thread_locks.keys()):
+                            if len(request.app.state.thread_locks) <= max_locks:
+                                break
+                            candidate = request.app.state.thread_locks.get(key)
+                            if key != thread_id and candidate is not None and not candidate.locked():
+                                request.app.state.thread_locks.pop(key, None)
 
         elapsed = time.perf_counter() - start
         from app.core.observability import build_observed_request_usage
+        observed = build_observed_request_usage(result)
+        route_label = result.get("route") or "unknown"
+        metrics.inc(
+            "route_requests_total",
+            endpoint="threads_ask",
+            route=route_label,
+            outcome="error" if (result.get("error") or result.get("error_code")) else "success",
+        )
+        total_tokens = observed.get("total_tokens")
+        if isinstance(total_tokens, int) and not isinstance(total_tokens, bool) and total_tokens >= 0:
+            metrics.inc("observed_tokens_total", value=total_tokens, route=route_label)
         # 当前 Graph 的 State 只存最新问题/答案；尚不支持多轮聊天历史拼接。
         return SessionAskResponse(
             thread_id=thread_id,
@@ -276,7 +312,7 @@ def create_session_router(
             sources=result.get("sources") or [],
             error_code=result.get("error_code"),
             total_cost=round(elapsed, 3),
-            observed_request_tokens=build_observed_request_usage(result),
+            observed_request_tokens=observed,
         )
 
     return router

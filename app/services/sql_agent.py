@@ -12,7 +12,9 @@ SQL 安全校验：
 """
 
 import os
+import re
 import sqlite3
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -65,19 +67,77 @@ if set(ALLOWED_COLUMNS) != ALLOWED_TABLES:
 # 2. 查询审计
 # ============================================================
 
-def audit_log(query: str, status: str, message: str = "") -> None:
-    """记录 success / blocked / timeout / failed 和对应原因。
+_AUDIT_LOCK = threading.Lock()
+_AUDIT_SENSITIVE_LITERAL_RE = re.compile(
+    r"(?is)\b([A-Za-z0-9_]*(?:password|passwd|secret|token|api[_-]?key|session[_-]?key))"
+    r"(?:\s*/\*.*?\*/\s*|\s*--[^\r\n]*[\r\n]+\s*|\s*)*"
+    r"(?:(?:=|!=|<>|LIKE|ILIKE|GLOB)\s*"
+    r"(?:\s*/\*.*?\*/\s*|\s*--[^\r\n]*[\r\n]+\s*)*"
+    r"(?:'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\d+)"
+    r"|IN\s*\([^)]*\))"
+)
 
-    当前沿用项目已有的本地文本日志格式。注意：原始 SQL 可能含敏感
-    常量；正式环境需要脱敏、控制文件权限并设置日志保留期限。
-    """
-    with open("sql_audit.log", "a", encoding="utf-8") as file:
-        file.write(
-            f"[{datetime.now()}] "
-            f"status={status} "
-            f"sql={query} "
-            f"message={message}\n"
-        )
+
+def _safe_int_env(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+def _redact_audit_text(text: str) -> str:
+    from app.core.observability import redact_text
+
+    cleaned = _AUDIT_SENSITIVE_LITERAL_RE.sub(r"\1='[REDACTED]'", str(text))
+    cleaned = redact_text(cleaned)
+    return cleaned.replace("\r", " ").replace("\n", " ")
+
+
+def _rotate_audit_file_if_needed(path: Path, max_bytes: int, backup_count: int) -> None:
+    if max_bytes <= 0 or backup_count <= 0:
+        return
+    try:
+        if not path.exists() or path.stat().st_size < max_bytes:
+            return
+    except OSError:
+        return
+    for idx in range(backup_count, 0, -1):
+        src = path if idx == 1 else path.with_name(f"{path.name}.{idx - 1}")
+        dst = path.with_name(f"{path.name}.{idx}")
+        if src.exists():
+            try:
+                src.replace(dst)
+            except OSError:
+                return
+
+
+def audit_log(query: str, status: str, message: str = "") -> None:
+    """记录 success / blocked / timeout / failed，支持线程安全轮转、脱敏与容错。"""
+    import sys
+    from datetime import timezone
+    from app.core.observability import get_request_id
+
+    raw_path = os.getenv("APP_AUDIT_LOG_PATH", "").strip()
+    audit_path = Path(raw_path or "sql_audit.log")
+    max_bytes = _safe_int_env("APP_AUDIT_LOG_MAX_BYTES", 10 * 1024 * 1024, minimum=0)
+    backup_count = _safe_int_env("APP_AUDIT_LOG_BACKUP_COUNT", 3, minimum=0)
+    safe_query = _redact_audit_text(query)
+    safe_message = _redact_audit_text(message)
+    req_id = get_request_id() or "-"
+    timestamp = datetime.now(tz=timezone.utc).isoformat()
+    line = f"[{timestamp}] req={req_id} status={status} sql={safe_query} message={safe_message}\n"
+    try:
+        with _AUDIT_LOCK:
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_audit_file_if_needed(audit_path, max_bytes, backup_count)
+            with open(audit_path, "a", encoding="utf-8") as file:
+                file.write(line)
+    except OSError as exc:
+        # Never crash or double-fail a completed SQL query because of an audit sink error.
+        print(f"sql audit write failed: {type(exc).__name__}", file=sys.stderr)
 
 
 # ============================================================

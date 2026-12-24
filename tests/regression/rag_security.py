@@ -1,8 +1,13 @@
+import os
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from langchain_core.documents import Document
+
+# Security regression swaps mock retriever outputs for the same question within
+# one process; disable the RAG response cache so each test hits the mock.
+os.environ["RAG_CACHE_ENABLED"] = "false"
 
 # Replace the import-time vector-store dependency before loading the real RAG
 # function. This suite needs neither Milvus startup nor embedding calls.

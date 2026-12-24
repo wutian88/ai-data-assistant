@@ -114,6 +114,12 @@ def init_knowledge() -> None:
     except BaseException:
         INIT_MARKER.unlink(missing_ok=True)
         raise
+    try:
+        from app.core.cache import invalidate_rag_cache
+        invalidate_rag_cache()
+    except Exception as exc:
+        # Process-local cache clear failure must never delete a freshly published marker.
+        print(f"[init-rag] cache invalidation skipped: {type(exc).__name__}")
     print(f"[init-rag] initialized {corpus.file_count} Markdown files / {expected_count} chunks")
 
 

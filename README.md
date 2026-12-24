@@ -448,6 +448,53 @@ README.md
 - Token usage 是可观测子集，缺失部分保持未知，不用于直接核对账单。
 - API 与工具 metadata 使用项目名，旧配置及数据文件名保留兼容读取；核心直接依赖已固定，但未完整锁定所有传递依赖。
 - CI 使用离线 Mock 和隔离数据，不验证真实模型回答质量或供应商可用性；真实模型评测需通过 `evals/` 单独执行。
+## 15. Production Hardening & Release Verification (2026-12-24)
+
+在原 `main`（`41601377`）基础上合入并完成多轮独立审查与修复的生产化加固：
+
+### 主要新增能力与配置
+
+| 维度 | 核心能力 | 关键环境变量（详见 `.env.example`） |
+| --- | --- | --- |
+| 结构化日志与脱敏 | JSON / 文本日志切换、`ContextVar` 自动透传 `X-Request-ID`（仅接受合法值，否则生成 UUID4）、统一脱敏 Bearer/Basic/Digest/Cookie/JSON 引号键/带前缀环境变量/`sk-*`（放行 `*_tokens` 指标键，线性时间正则无 O(n²) 回溯）、`sql_audit.log` 线程安全轮转与敏感字面量脱敏（UTC + `request_id`） | `LOG_FORMAT=json`、`LOG_LEVEL=INFO`、`APP_AUDIT_LOG_PATH=/data/sql_audit.log`、`APP_AUDIT_LOG_MAX_BYTES=10485760`、`APP_AUDIT_LOG_BACKUP_COUNT=3` |
+| 监控与 `/metrics` | 线程安全 `MetricsRegistry`（Counter / Gauge / Histogram），支持 Prometheus 0.0.4 与 `?format=json`（未知格式返回 `400`）；**默认 fail-closed**（`METRICS_ALLOW_UNAUTHENTICATED=false`，未配置 `METRICS_TOKEN` 返回 `503`；支持 `X-Metrics-Token` 与 `Authorization: Bearer` 常量时间 UTF-8 字节校验） | `METRICS_TOKEN`、`METRICS_ALLOW_UNAUTHENTICATED=false` |
+| 重试预算与抖动 | 滑窗比例 `RetryBudget`、剩余 `deadline` 检查、`RETRY_JITTER`（严格不低于 `Retry-After`）、RFC 9110 `Retry-After` 秒数/HTTP-date 解析、排除非幂等 `409` 并识别 `httpx` 传输/超时错误 | `RETRY_BUDGET_RATIO=0.2`、`RETRY_BUDGET_WINDOW_SECONDS=60`、`RETRY_BUDGET_MIN_RETRIES=2`、`RETRY_JITTER=0.2` |
+| 限流、取消与锁边界 | 支持滑窗与令牌桶（`TokenBucketLimiter` 锁内时钟/原子 `configure`/LRU+TTL 有界键，严格不超 `max_keys`）；并发 `429` 返回 `Retry-After`；SSE `answer_events` 使用 `aclosing()` 并通过 `timeout_ctx.expired()` 准确区分超时与取消，移除并发 `request.is_disconnected()` 竞争；`/threads/{id}/ask` 锁释放与回收原子化；`/rate-limit-test` 默认关闭（未启用时在限流前直接返回 `404`） | `RATE_LIMIT_ENABLED=true`、`RATE_LIMIT_MODE=sliding_window`、`RATE_LIMIT_MAX_KEYS=4096`、`RATE_LIMIT_IDLE_TTL_SECONDS=600`、`CONCURRENCY_RETRY_AFTER_SECONDS=1`、`THREAD_LOCKS_MAX_SIZE=1024`、`ENABLE_DEBUG_ENDPOINTS=false` |
+| RAG 检索加固与隔离缓存 | 有界共享线程池 + 非阻塞信号量防止超时泄漏线程；可选 `score_threshold` / `metadata_filter` / 去重；`source`、正文与问题均中和带属性 XML 闭合标签及控制/零宽/bidi 字符；`ScopedTTLLRUCache`（深拷贝、`None` 与 `"anonymous"` 分离、类型化 canonical key、`st_mtime_ns + fstat` 版本指纹，命中清零 `usage` 防止重复计费）；**`rag_node -> mcp.client -> mcp.server:knowledge_query` 通过独立环境变量 `APP_RAG_CACHE_SCOPE_USER` 传递可信身份**（与 SQL 的 `APP_AUTHENTICATED_USER_ID` 分离），`user_a`/`user_b`/匿名隔离，未识别环境身份 fail-safe 禁用缓存 | `RAG_CACHE_ENABLED=true`、`RAG_CACHE_MAX_SIZE=256`、`RAG_CACHE_TTL_SECONDS=300`、`RAG_RETRIEVAL_TIMEOUT_SECONDS=10`、`RAG_SCORE_THRESHOLD`、`KB_VERSION`（可选覆盖） |
+| 容器与 CI 加固 | `Dockerfile` 非 root `USER 10001:10001`、`HOME=/tmp`、`APP_DATA_DIR=/data`、无代理 `HEALTHCHECK`（`start_period=60s`）；`compose.yaml` 增加 `read_only: true`、限额 `tmpfs /tmp`（`128m,nosuid,nodev,mode=1777`）、`cap_drop: [ALL]`、`no-new-privileges:true`、`mem_limit: 1g`、`cpus: 1.0`、`json-file` 日志轮转与回环绑定；CI 增加 `concurrency`、`pip check`、`compileall`、跟踪文件与密钥扫描、`persist-credentials: false` 与无网络非 root 只读容器 import smoke | 无 |
+
+### 旧版 root 卷原地升级提示
+
+历史版本镜像以 `root` 运行；原地升级至 `USER 10001:10001` 前，请先备份数据卷并执行一次性属主迁移（否则会出现 `PermissionError`）：
+
+```sh
+docker compose stop app
+docker run --rm -v ai-data-assistant_app-data:/data alpine chown -R 10001:10001 /data
+docker compose up -d
+```
+
+若使用自定义 `-p` 项目名，请替换对应卷名。
+
+### 实测验证结果（2026-12-24，仅合成数据与占位配置）
+
+| 检查项 | 实际结果 |
+| --- | --- |
+| `python -m compileall -q app scripts tests` | exit `0` |
+| `python -m pip check` | exit `0`（`No broken requirements found.`） |
+| `python -m pytest tests -p no:cacheprovider -q` | **`173 passed, 2 warnings in 32.44s`**（exit `0`；2 条上游 DeprecationWarning） |
+| `python -m scripts.run_regression` | **`8/8 passed`**（exit `0`） |
+| `docker compose config --quiet` | exit `0`（临时占位 `.env`，校验后即删除） |
+| `docker build --tag ai-data-assistant:release-verify` | exit `0`；镜像 ID `sha256:76a9a21447b1e06608b53b61458bf2c0b48e6819a26529260f518d09793b622d`（原 `ai-data-assistant:latest` `9cf941386879` 保持未改） |
+| 隔离只读容器启动与健康检查 | `uid=10001(appuser)`、`DOCKER_HEALTH=healthy`、`/health/live=200`、`/health/ready=200`、`/metrics` 无令牌 `401` / 带令牌 `200`（Prometheus 与 JSON）、`/rate-limit-test=404`、JSON 日志正常且无泄密 |
+
+### 明确实测限制
+
+- **离线验证边界**：本轮未读取私有 `.env`，未调用真实 DashScope LLM 或 Embedding API，未执行 `scripts.init_knowledge` 连接外部服务，也未做线上真实流量压测与 P95/P99 测算。
+- **隔离容器范围**：隔离容器验证使用 `scripts.init_demo_db` + `uvicorn` 和临时 `tmpfs /data`，未执行 `init_knowledge` 与 `milvus-lite` 真实写入；`mem_limit: 1g` / `cpus: 1.0` 在高并发 stdio MCP 子进程场景下须上线前实测 RSS 调整。
+- **单进程内存态与 MCP 子进程局限**：`MetricsRegistry`、限流器、`RetryBudget` 与 `rag_cache` 均为单进程内存态；当前每次 `/ask`、`/ask/stream`、`/threads/{id}/ask` 通过 stdio 启动新的 `python -m app.mcp.server` 子进程，`rag_cache` 仅在同进程调用或未来改用常驻 MCP / Redis 时获得跨请求命中；独立执行 `scripts/init_knowledge.py` 无法直接清空运行中 API 进程的内存缓存，依赖 `.milvus_initialized` 指纹更新。
+- **慢客户端超时边界**：`answer_events` 在 `asyncio.timeout` 覆盖 `yield` 的场景下，若客户端在 `send()` 阶段长时间阻塞，超时可能表现为任务取消；生产环境建议配合反向代理写超时与流式监控。
+- **生产部署建议**：对外暴露前需接入 HTTPS/TLS 网关、真实 OAuth2/JWT/OIDC 身份系统、Redis（共享限流/缓存）、Prometheus/Grafana/Alertmanager 与集中式日志平台。
+
 ## Demo 演示示例
 
 ### SQL 数据查询

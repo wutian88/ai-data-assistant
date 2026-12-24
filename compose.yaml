@@ -6,8 +6,11 @@ services:
 
     image: ai-data-assistant
     container_name: ai-data-assistant
+    restart: unless-stopped
+
+    # Bind to loopback by default; place behind a TLS reverse proxy in production.
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
     # Load the private root configuration without copying it into the image.
     # New deployments use SESSION_USER_A_KEY / SESSION_USER_B_KEY in this file.
@@ -15,8 +18,34 @@ services:
       - ./.env
     environment:
       APP_DATA_DIR: /data
+      APP_AUDIT_LOG_PATH: /data/sql_audit.log
+      LOG_FORMAT: json
+      ENABLE_DEBUG_ENDPOINTS: "false"
+      METRICS_ALLOW_UNAUTHENTICATED: "false"
+
+    # Hardened container filesystem and privilege boundaries.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    # Resource guardrails (adjust to host sizing).
+    mem_limit: 1g
+    cpus: 1.0
+
+    # Keep container stdout logs bounded.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
     # Keep the existing Compose project and its persistent volume.
+    # Note: upgrading an existing root-owned volume to UID 10001 requires a
+    # one-time backup and `chown -R 10001:10001 /data` (see README).
     volumes:
       - app-data:/data
 
@@ -37,12 +66,12 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2)"
+          "import urllib.request; opener=urllib.request.build_opener(urllib.request.ProxyHandler({})); opener.open('http://127.0.0.1:8000/health/live', timeout=2)"
         ]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 60s
 
 volumes:
   app-data:

@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   offline-tests:
     runs-on: ubuntu-latest
@@ -21,6 +25,8 @@ jobs:
       APP_API_KEY: offline-app-key
       SESSION_USER_A_KEY: offline-user-a-key
       SESSION_USER_B_KEY: offline-user-b-key
+      METRICS_TOKEN: offline-metrics-token
+      LOG_FORMAT: json
       LANGSMITH_TRACING: 'false'
       LANGCHAIN_TRACING: 'false'
       LANGCHAIN_TRACING_V2: 'false'
@@ -29,6 +35,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -40,7 +48,69 @@ jobs:
             requirements-ui.txt
       - name: Install dependencies
         run: python -m pip install -r requirements.txt -r requirements-dev.txt -r requirements-ui.txt
+      - name: Check dependency consistency
+        run: python -m pip check
+      - name: Syntax and bytecode compile check
+        run: python -m compileall -q app scripts tests
+      - name: Hygiene and secret pattern check
+        run: |
+          python - <<'EOF'
+          import pathlib, re, subprocess, sys
+          raw = subprocess.check_output(['git', 'ls-files', '-z'])
+          files = [p.decode('utf-8', errors='surrogateescape') for p in raw.split(b'\0') if p]
+          forbidden = re.compile(
+              r'(^|/)\.env($|\.(?!example$))|\.(pem|key|p12|pfx|jks)$|(^|/)(id_rsa|id_ed25519)$|sql_audit\.log(\.\d+)?$',
+              re.I,
+          )
+          bad_files = [f for f in files if forbidden.search(f)]
+          if bad_files:
+              print('Forbidden tracked files:', bad_files)
+              sys.exit(1)
+          secret_pat = re.compile(
+              r'\bsk-[A-Za-z0-9_-]{20,}\b|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+          )
+          hits = []
+          for f in files:
+              p = pathlib.Path(f)
+              if not p.is_file() or p.suffix.lower() in {'.png', '.jpg', '.jpeg', '.db'}:
+                  continue
+              text = p.read_text(encoding='utf-8', errors='ignore')
+              if secret_pat.search(text):
+                  hits.append(f)
+          if hits:
+              print('Potential secret material found in:', hits)
+              sys.exit(1)
+          print('Hygiene and secret check passed for', len(files), 'tracked files.')
+          EOF
       - name: Run offline pytest
         run: python -m pytest tests -p no:cacheprovider
       - name: Run eight-module offline regression
         run: python -m scripts.run_regression
+
+  container-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: offline-tests
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build container image (no push)
+        run: docker build --tag ai-data-assistant:ci .
+      - name: Hardened container import smoke check (no network, no real keys)
+        run: |
+          docker run --rm --network none \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+            --tmpfs /data:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -e APP_API_KEY=offline-app-key \
+            -e DASHSCOPE_API_KEY=offline-dashscope-key \
+            -e SESSION_USER_A_KEY=offline-user-a-key \
+            -e SESSION_USER_B_KEY=offline-user-b-key \
+            -e METRICS_TOKEN=offline-metrics-token \
+            -e METRICS_ALLOW_UNAUTHENTICATED=false \
+            ai-data-assistant:ci \
+            python -c "import os, app.main; assert os.getuid() == 10001; print('container smoke ok')"

@@ -1,4 +1,5 @@
 import logging
+import os
 
 from pydantic import BaseModel
 from mcp.server import MCPServer
@@ -15,6 +16,7 @@ from app.services.sql_agent import sql_answer_with_usage
 # ============================================================
 
 logger = logging.getLogger(__name__)
+_ALLOWED_RAG_CACHE_USERS = frozenset({"user_a", "user_b"})
 
 
 # ============================================================
@@ -83,10 +85,27 @@ def knowledge_query(
 ) -> RAGResult:
 
     try:
-
-        result = rag_answer_with_usage(
-            question
-        )
+        raw_user = os.getenv("APP_RAG_CACHE_SCOPE_USER")
+        if raw_user in _ALLOWED_RAG_CACHE_USERS:
+            result = rag_answer_with_usage(
+                question,
+                user_id=raw_user,
+                scope="rag_user",
+            )
+        elif raw_user is None or raw_user == "":
+            result = rag_answer_with_usage(
+                question,
+                user_id=None,
+                scope="rag_public_anonymous",
+            )
+        else:
+            # Untrusted/unrecognized ambient identity fails safe: disable cache.
+            result = rag_answer_with_usage(
+                question,
+                user_id=None,
+                scope="rag_untrusted",
+                use_cache=False,
+            )
 
         return RAGResult(
             answer=result["answer"],

@@ -18,6 +18,7 @@ async def call_mcp_tool(
     # Never inherit a stale ambient identity. The value comes from an already
     # authenticated server-side request state and is not part of tool arguments.
     child_env.pop("APP_AUTHENTICATED_USER_ID", None)
+    child_env.pop("APP_RAG_CACHE_SCOPE_USER", None)
     # The child receives only the resolved identity, never the caller's secrets.
     for credential_name in (
         "SESSION_USER_A_KEY", "SESSION_USER_B_KEY",
@@ -26,6 +27,9 @@ async def call_mcp_tool(
         child_env.pop(credential_name, None)
     if tool_name == "business_query" and authenticated_user_id in {"user_a", "user_b"}:
         child_env["APP_AUTHENTICATED_USER_ID"] = authenticated_user_id
+    elif tool_name == "knowledge_query" and authenticated_user_id in {"user_a", "user_b"}:
+        # Keep SQL privilege env isolated; pass a separate cache-scoping env for RAG.
+        child_env["APP_RAG_CACHE_SCOPE_USER"] = authenticated_user_id
 
     server = StdioServerParameters(
         command=sys.executable,

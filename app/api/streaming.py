@@ -4,15 +4,16 @@ import json
 import logging
 import time
 from contextlib import aclosing
-from typing import Callable
+from typing import Any, Callable
 
 import anyio
 from fastapi import APIRouter, Depends, Request
+from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
 from app.api.sessions import _build_initial_state, optional_authenticated_user
 from app.core.config import END_TO_END_TIMEOUT_SECONDS
-from app.core.observability import build_observed_request_usage
+from app.core.observability import build_observed_request_usage, metrics
 
 logger = logging.getLogger(__name__)
 ANSWER_CHUNK_CHARS = 80
@@ -37,7 +38,7 @@ class DisconnectAwareResponse(StreamingResponse):
                 async def transmit():
                     try:
                         await self.stream_response(send)
-                    except OSError:
+                    except (OSError, anyio.BrokenResourceError, ClientDisconnect):
                         # A disconnected transport cannot receive an error event.
                         pass
                     finally:
@@ -51,16 +52,23 @@ class DisconnectAwareResponse(StreamingResponse):
                 await self.body_iterator.aclose()
 
 
+def _is_real_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 async def _answer_events_impl(
     workflow,
     question: str,
     request_id: str,
     recursion_limit: int,
     user_id: str | None = None,
+    is_disconnected: Callable[[], Any] | None = None,
+    timeout_ctx: asyncio.Timeout | None = None,
 ):
     started = time.perf_counter()
     state = _build_initial_state(question, request_id, user_id)
     outcome = "cancelled"
+    done_emitted = False
     first_delta = None
     logger.info("[%s] stream connected | usage=null", request_id)
     try:
@@ -71,6 +79,9 @@ async def _answer_events_impl(
         )
         async with aclosing(updates):
             async for update in updates:
+                if is_disconnected is not None and await is_disconnected():
+                    outcome = "cancelled"
+                    return
                 for node, values in update.items():
                     if not isinstance(values, dict):
                         raise ValueError("Invalid graph update")
@@ -91,25 +102,50 @@ async def _answer_events_impl(
             raise ValueError("Graph did not complete an answer")
         # Only a completed graph answer is emitted; SQL/JSON tools remain atomic.
         for offset in range(0, len(answer), ANSWER_CHUNK_CHARS):
+            if is_disconnected is not None and await is_disconnected():
+                outcome = "cancelled"
+                return
             if first_delta is None:
                 first_delta = time.perf_counter() - started
                 logger.info("[%s] stream first_delta | elapsed=%.3fs", request_id, first_delta)
             yield sse_event("delta", {"text": answer[offset:offset + ANSWER_CHUNK_CHARS]})
             await asyncio.sleep(0)  # Cancellation point; no artificial typing delay.
+        observed_usage = build_observed_request_usage(state)
+        total_tokens = observed_usage.get("total_tokens")
+        if _is_real_int(total_tokens) and total_tokens >= 0:
+            metrics.inc("observed_tokens_total", value=total_tokens, route=state["route"])
+        outcome = "completed"
+        done_emitted = True
         yield sse_event("done", {
             "status": "completed", "request_id": request_id, "route": state["route"],
             "sources": state.get("sources") or [],
-            "usage": build_observed_request_usage(state),
+            "usage": observed_usage,
         })
-        outcome = "completed"
+    except asyncio.CancelledError:
+        if timeout_ctx is not None and timeout_ctx.expired():
+            outcome = "timeout"
+            metrics.inc("request_timeouts_total", endpoint="ask_stream")
+        else:
+            outcome = "cancelled"
+        raise
     except TimeoutError:
         outcome = "timeout"
+        metrics.inc("request_timeouts_total", endpoint="ask_stream")
         raise
     except Exception as exc:
         outcome = "error"
         logger.warning("[%s] stream failed | exception_type=%s", request_id, type(exc).__name__)
-        yield sse_event("error", {"error_code": "INTERNAL_ERROR", "request_id": request_id})
+        if not done_emitted:
+            yield sse_event("error", {"error_code": "INTERNAL_ERROR", "request_id": request_id})
     finally:
+        if outcome == "cancelled":
+            metrics.inc("request_cancellations_total", endpoint="ask_stream")
+        metrics.inc(
+            "route_requests_total",
+            endpoint="ask_stream",
+            route=state.get("route") or "unknown",
+            outcome=outcome,
+        )
         logger.info(
             "[%s] stream end | status=%s | elapsed=%.3fs | first_delta=%s | usage=%s",
             request_id, outcome, time.perf_counter() - started, first_delta,
@@ -123,19 +159,29 @@ async def answer_events(
     request_id: str,
     recursion_limit: int,
     user_id: str | None = None,
+    is_disconnected: Callable[[], Any] | None = None,
 ):
     """Apply the same end-to-end budget to graph work and SSE delivery."""
+    timeout_ctx = asyncio.timeout(END_TO_END_TIMEOUT_SECONDS)
+    done_seen = False
+    events = _answer_events_impl(
+        workflow, question, request_id, recursion_limit, user_id,
+        is_disconnected=is_disconnected,
+        timeout_ctx=timeout_ctx,
+    )
     try:
-        async with asyncio.timeout(END_TO_END_TIMEOUT_SECONDS):
-            async for event in _answer_events_impl(
-                workflow, question, request_id, recursion_limit, user_id,
-            ):
-                yield event
+        async with aclosing(events):
+            async with timeout_ctx:
+                async for event in events:
+                    if event.startswith("event: done\n"):
+                        done_seen = True
+                    yield event
     except TimeoutError:
-        yield sse_event("error", {
-            "error_code": "END_TO_END_TIMEOUT",
-            "request_id": request_id,
-        })
+        if not done_seen:
+            yield sse_event("error", {
+                "error_code": "END_TO_END_TIMEOUT",
+                "request_id": request_id,
+            })
 
 
 def create_streaming_router(request_model, get_workflow: Callable, recursion_limit: int,
@@ -151,6 +197,8 @@ def create_streaming_router(request_model, get_workflow: Callable, recursion_lim
         __: None = Depends(limit_concurrency, scope="request"),
         user_id: str | None = Depends(optional_authenticated_user),
     ):
+        # Rely solely on DisconnectAwareResponse.listen_for_disconnect(receive)
+        # to avoid concurrent waiters on the same ASGI receive() callable.
         return DisconnectAwareResponse(
             answer_events(
                 get_workflow(), body.question, request.state.request_id,
