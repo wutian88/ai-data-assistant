@@ -171,9 +171,11 @@ python -m pytest tests
 python -m scripts.run_regression
 ```
 
-pytest 和 regression 使用测试专用隔离：无效测试凭证、项目外临时 SQLite 数据、Mock LLM/HTTP/检索器、socket/DNS guard；阻止读取私有根 `.env`，RAG 回归不启动 Milvus。测试保护不进入正常业务启动链路。原 8 个 regression 模块继续通过 subprocess 执行，pytest 包含这 8 个包装用例。
+pytest 和 regression 使用测试专用隔离：无效测试凭证、项目外临时 SQLite 数据、隔离的模型、HTTP 与检索测试组件、socket/DNS guard；阻止读取私有根 `.env`，RAG 回归不启动 Milvus。测试保护不进入正常业务启动链路。原 8 个 regression 模块继续通过 subprocess 执行，pytest 包含这 8 个包装用例。
 
 ### 历史验收记录（2026-10-02）
+
+当前增强版的验证基线为 [a7efe48](https://github.com/wutian88/ai-data-assistant/commit/a7efe48554f74409df87aebae5f63cd6bb538d68)。本地 pytest 通过 **173 项**，另有 2 条依赖弃用警告。独立运行八模块回归通过 **8/8**，对应包装用例已包含在 173 项中。[GitHub Actions 运行记录](https://github.com/wutian88/ai-data-assistant/actions/runs/51541199194) 显示离线测试和 Docker 构建均通过。该流程不推送镜像，也不自动部署。容器启动验证及限制见第 15 节。
 
 下表中的 96 项对应 10 月 2 日版本。后续两次验收分别通过 125 项和 138 项。各版本单独计数，独立运行的 8 个模块也不重复计入 pytest 总数。
 
@@ -193,7 +195,7 @@ pytest 和 regression 使用测试专用隔离：无效测试凭证、项目外�
 
 ### 历史验证记录（2026-10-15）
 
-行级权限与有限重试合并前，SSE 与命名兼容改造后，本地 `python -B -m pytest -q -p no:cacheprovider` 为 **125 passed, 2 warnings in 51.31s**，独立八模块回归 8/8 通过。该次 125 项包含原有 97 项、13 项 SSE 检查及 15 项命名兼容检查；8 个回归包装已包含在总数中。两个警告来自现有依赖弃用提示。真实模型评测未运行；本机 SSE 验证使用阻断外部网络的 Mock 图。此数字是当时的历史结果，不是当前 main 的总数。
+行级权限与有限重试合并前，SSE 与命名兼容改造后，本地 `python -B -m pytest -q -p no:cacheprovider` 为 **125 passed, 2 warnings in 51.31s**，独立八模块回归 8/8 通过。该次 125 项包含原有 97 项、13 项 SSE 检查及 15 项命名兼容检查；8 个回归包装已包含在总数中。两个警告来自现有依赖弃用提示。真实模型评测未运行；本机 SSE 验证使用禁止外网访问的离线工作流。此数字是当时的历史结果，不是当前 main 的总数。
 
 ### 行级权限与有限重试功能验收（2026-10-21）
 
@@ -447,7 +449,7 @@ README.md
 - 固定日期使数据可复现，不能把“最近 30 天”解释成运行当天；当前价格估算不能冒充历史交易收入。
 - Token usage 是可观测子集，缺失部分保持未知，不用于直接核对账单。
 - API 与工具 metadata 使用项目名，旧配置及数据文件名保留兼容读取；核心直接依赖已固定，但未完整锁定所有传递依赖。
-- CI 使用离线 Mock 和隔离数据，不验证真实模型回答质量或供应商可用性；真实模型评测需通过 `evals/` 单独执行。
+- CI 使用离线测试和隔离数据，不验证真实模型回答质量或供应商可用性；真实模型评测需通过 `evals/` 单独执行。
 ## 15. Production Hardening & Release Verification (2026-12-24)
 
 在原 `main`（`41601377`）基础上合入并完成多轮独立审查与修复的生产化加固：
